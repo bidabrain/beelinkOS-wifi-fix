@@ -1,0 +1,23 @@
+services:
+  wifi-watchdog:
+    image: ghcr.io/bidabrain/beelinkos-wifi-fix:latest
+    container_name: wifi-watchdog
+    restart: always
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    environment:
+      TZ: Asia/Seoul
+      WIFI_IF: wlan0
+      PING_TARGETS: "1.1.1.1 8.8.8.8"
+      CHECK_INTERVAL: "30"
+      LOSS_LIMIT: "60"
+      RTT_LIMIT: "800"
+      BAD_LIMIT: "3"
+      COOLDOWN: "300"
+      DAILY_AT: "0105"
+      POWER_SAVE_OFF: "1"
+    volumes:
+      - /DATA/AppData/wifi-watchdog:/data
+      - /run/dbus:/run/dbus
