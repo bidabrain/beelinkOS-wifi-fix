@@ -18,6 +18,9 @@ services:
       COOLDOWN: "300"
       DAILY_AT: "0105"
       POWER_SAVE_OFF: "1"
+      REBOOT_ON_FAIL: "1"
+      REBOOT_MIN_INTERVAL: "21600"
+      BOOT_GRACE: "900"
     volumes:
       - /DATA/AppData/wifi-watchdog:/data
       - /run/dbus:/run/dbus

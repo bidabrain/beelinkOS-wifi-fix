@@ -1,22 +1,28 @@
 #!/bin/sh
 # WiFi watchdog: keeps a NAS's WiFi link healthy.
-# - turns WiFi power saving off (and keeps it off)
-# - reconnects WiFi when latency/packet loss shows the link is stuck
-# - optional daily proactive reconnect (e.g. right after the router's scheduled reboot)
-# Runs inside a container with --network host and NET_ADMIN.
+#   1. turns WiFi power saving off (and keeps it off)
+#   2. when latency/packet loss shows the link is stuck -> reconnect WiFi
+#   3. if the link is still stuck after reconnecting -> reboot the host (rate limited)
+#   4. optional daily proactive reconnect (e.g. right after the router's scheduled reboot)
+# Runs inside a container with --network host, NET_ADMIN and /run/dbus mounted.
 
 IF=${WIFI_IF:-wlan0}
 TARGETS=${PING_TARGETS:-"1.1.1.1 8.8.8.8"}
-INTERVAL=${CHECK_INTERVAL:-30}     # seconds between checks
-LOSS_LIMIT=${LOSS_LIMIT:-60}       # % packet loss counted as bad
-RTT_LIMIT=${RTT_LIMIT:-800}        # ms average latency counted as bad
-BAD_LIMIT=${BAD_LIMIT:-3}          # consecutive bad checks before reconnect
-COOLDOWN=${COOLDOWN:-300}          # min seconds between reconnects
-DAILY_AT=${DAILY_AT-0105}          # HHMM daily reconnect; empty = disabled
+INTERVAL=${CHECK_INTERVAL:-30}            # seconds between checks
+LOSS_LIMIT=${LOSS_LIMIT:-60}              # % packet loss counted as bad
+RTT_LIMIT=${RTT_LIMIT:-800}               # ms average latency counted as bad
+BAD_LIMIT=${BAD_LIMIT:-3}                 # consecutive bad checks before reconnect
+COOLDOWN=${COOLDOWN:-300}                 # min seconds between reconnects
+DAILY_AT=${DAILY_AT-0105}                 # HHMM daily reconnect; empty = disabled
 POWER_SAVE_OFF=${POWER_SAVE_OFF:-1}
-LOG=${LOG_FILE:-/data/watchdog.log}
+REBOOT_ON_FAIL=${REBOOT_ON_FAIL:-1}       # reboot host when reconnect does not help
+REBOOT_MIN_INTERVAL=${REBOOT_MIN_INTERVAL:-21600}  # at most one reboot per 6h
+BOOT_GRACE=${BOOT_GRACE:-900}             # no checks during the first 15 min after host boot
+DATA=${DATA_DIR:-/data}
+LOG=${LOG_FILE:-$DATA/watchdog.log}
+REBOOT_STAMP=$DATA/last_reboot
 
-mkdir -p "$(dirname "$LOG")"
+mkdir -p "$DATA" "$(dirname "$LOG")"
 
 log() {
   line="$(date '+%F %T') $*"
@@ -25,6 +31,8 @@ log() {
   s=$(wc -c < "$LOG")
   if [ "$s" -gt 2000000 ]; then tail -n 3000 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"; fi
 }
+
+host_uptime() { cut -d. -f1 /proc/uptime; }
 
 ps_off() {
   [ "$POWER_SAVE_OFF" = "1" ] || return 0
@@ -48,6 +56,21 @@ probe() {
   echo "$best_loss $best_avg"
 }
 
+is_bad() { [ "$1" -ge "$LOSS_LIMIT" ] || [ "$2" -ge "$RTT_LIMIT" ]; }
+
+# LAN check via ARP (works even when the router ignores ping).
+# Returns 0 when the WiFi hop to the router is healthy (>=3 of 5 replies, all < 200ms).
+lan_ok() {
+  gw=$(ip route 2>/dev/null | awk -v i="$IF" '$1=="default" && $0 ~ ("dev " i) {print $3; exit}')
+  [ -z "$gw" ] && return 1
+  out=$(arping -c 5 -w 8 -I "$IF" "$gw" 2>/dev/null)
+  replies=$(echo "$out" | grep -c "reply from")
+  slow=$(echo "$out" | grep "reply from" | sed -n 's/.* \([0-9.]*\)ms.*/\1/p' | awk '$1>200' | wc -l)
+  log "arp gw=$gw replies=$replies/5 slow=$slow"
+  [ "$replies" -ge 3 ] && [ "$slow" -eq 0 ]
+}
+
+# returns 0 if the link is healthy after reconnecting
 reconnect() {
   log "RECONNECT ($1) before: $(linkinfo)"
   if nmcli -t general status >/dev/null 2>&1; then
@@ -58,29 +81,59 @@ reconnect() {
     log "nmcli unavailable, using ip link down/up"
     ip link set "$IF" down; sleep 3; ip link set "$IF" up
   fi
-  sleep 20
-  ps_off
+  last_rc=$(date +%s)
+  sleep 20; ps_off
   set -- $(probe)
   log "after reconnect: loss=$1% avg=${2}ms $(linkinfo)"
-  last_rc=$(date +%s)
+  is_bad "$1" "$2" || return 0
+  sleep 60
+  set -- $(probe)
+  log "after reconnect +60s: loss=$1% avg=${2}ms $(linkinfo)"
+  ! is_bad "$1" "$2"
 }
 
-log "watchdog start if=$IF targets='$TARGETS' interval=${INTERVAL}s daily_at='${DAILY_AT}' $(linkinfo)"
+reboot_host() {
+  [ "$REBOOT_ON_FAIL" = "1" ] || { log "reconnect did not help; REBOOT_ON_FAIL=0, not rebooting"; return; }
+  if lan_ok; then
+    log "WiFi hop to router looks healthy -> internet/router problem, not rebooting"
+    return
+  fi
+  now=$(date +%s); last=$(cat "$REBOOT_STAMP" 2>/dev/null || echo 0)
+  if [ $((now-last)) -lt "$REBOOT_MIN_INTERVAL" ]; then
+    log "reconnect did not help, but last reboot was $(( (now-last)/60 )) min ago (< $((REBOOT_MIN_INTERVAL/60)) min) -> not rebooting"
+    return
+  fi
+  echo "$now" > "$REBOOT_STAMP"
+  log "REBOOT: reconnect did not fix the link, rebooting host $(linkinfo)"
+  sync
+  dbus-send --system --print-reply --dest=org.freedesktop.login1 /org/freedesktop/login1 \
+    org.freedesktop.login1.Manager.Reboot boolean:false >/dev/null 2>&1 \
+    || log "REBOOT request via logind failed (is /run/dbus mounted?)"
+  sleep 300
+}
+
+log "watchdog start if=$IF targets='$TARGETS' interval=${INTERVAL}s daily_at='${DAILY_AT}' reboot_on_fail=$REBOOT_ON_FAIL host_uptime=$(host_uptime)s $(linkinfo)"
 ps_off
-bad=0; last_rc=0; last_daily=""; n=0
+bad=0; last_rc=0; last_daily=""; n=0; grace_logged=0
 while true; do
   ps_off
+  up=$(host_uptime)
+  if [ "$up" -lt "$BOOT_GRACE" ]; then
+    [ "$grace_logged" = 0 ] && { log "host booted ${up}s ago, waiting until ${BOOT_GRACE}s before checking"; grace_logged=1; }
+    sleep "$INTERVAL"; continue
+  fi
   now=$(date +%s); hm=$(date +%H%M); day=$(date +%F)
   if [ -n "$DAILY_AT" ] && [ "$hm" = "$DAILY_AT" ] && [ "$last_daily" != "$day" ]; then
     last_daily=$day
-    reconnect "daily $DAILY_AT"
+    reconnect "daily $DAILY_AT" || reboot_host
   fi
   set -- $(probe); loss=$1; avg=$2
-  if [ "$loss" -ge "$LOSS_LIMIT" ] || [ "$avg" -ge "$RTT_LIMIT" ]; then
+  if is_bad "$loss" "$avg"; then
     bad=$((bad+1))
     log "BAD $bad/$BAD_LIMIT loss=${loss}% avg=${avg}ms $(linkinfo)"
     if [ "$bad" -ge "$BAD_LIMIT" ] && [ $((now-last_rc)) -ge "$COOLDOWN" ]; then
-      reconnect "link bad"; bad=0
+      reconnect "link bad" || reboot_host
+      bad=0
     fi
   else
     [ "$bad" -gt 0 ] && log "recovered loss=${loss}% avg=${avg}ms"

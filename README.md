@@ -18,8 +18,12 @@ NAS 通过 WiFi 联网，路由器（例如每天定时重启的公共路由器�
 
 1. **关闭 WiFi 省电**：启动时执行 `iw dev wlan0 set power_save off`，之后每轮检查，被改回去就再关掉。
 2. **检测并自动重连**：每 30 秒 ping 一次 `1.1.1.1` 和 `8.8.8.8`。丢包 ≥60% 或平均延迟 ≥800ms 记为一次异常；连续 3 次异常就通过 NetworkManager 断开并重连 WiFi，两次重连之间至少间隔 5 分钟。
-3. **每日主动重连（可选）**：每天在指定时间（默认 01:05）主动重连一次，用来应对路由器定时重启。
-4. **记录日志**：写到 `/DATA/AppData/wifi-watchdog/watchdog.log`，超过 2MB 自动截短。
+3. **重连无效就重启 NAS**：重连后等 20 秒检查一次，还不通就再等 60 秒复查；两次都不通，才通过 systemd-logind 正常重启宿主机，效果和在网页上点"重启"一样。重启前有三道保护：
+   - **区分是不是宽带的问题**：先用 ARP 探测路由器。到路由器这一段 WiFi 正常，只是外网不通的话，说明是宽带或路由器的问题，不会重启。
+   - **限制重启频率**：两次自动重启之间至少隔 6 小时（`REBOOT_MIN_INTERVAL`）。重启时间记录在 `/DATA/AppData/wifi-watchdog/last_reboot` 里，NAS 重启后这个限制依然有效。
+   - **开机保护期**：开机后 15 分钟内（`BOOT_GRACE`）不做检测，给系统和各个容器留出启动时间。
+4. **每日主动重连（可选）**：每天在指定时间（默认 01:05）主动重连一次，用来应对路由器定时重启。如果这次重连后网络仍然不通，也会按第 3 步的规则处理。
+5. **记录日志**：写到 `/DATA/AppData/wifi-watchdog/watchdog.log`，超过 2MB 自动截短。
 
 不修改宿主机系统文件，删除容器即可完全撤销。
 
@@ -63,6 +67,9 @@ sudo env DOCKER_CONFIG=/DATA/AppData/wifi-watchdog/.docker docker run -d \
 | `COOLDOWN` | `300` | 两次重连之间的最小间隔（秒） |
 | `DAILY_AT` | `0105` | 每日主动重连时间，格式 `HHMM`（24 小时制）；设为空字符串则关闭 |
 | `POWER_SAVE_OFF` | `1` | 设为 `0` 则不修改省电设置 |
+| `REBOOT_ON_FAIL` | `1` | 重连无效时是否自动重启 NAS；设为 `0` 则只记录日志、不重启 |
+| `REBOOT_MIN_INTERVAL` | `21600` | 两次自动重启之间的最小间隔（秒），默认 6 小时 |
+| `BOOT_GRACE` | `900` | 开机后多少秒内不做检测，默认 15 分钟 |
 | `TZ` | 镜像默认 UTC | 时区，影响 `DAILY_AT` 和日志时间，例如 `Asia/Shanghai`、`Asia/Seoul` |
 
 ### 修改每日重连时间
@@ -91,6 +98,13 @@ sudo docker logs -f wifi-watchdog
 - `after reconnect: ...`：重连 20 秒后的延迟和速率，用来判断重连是否有效
 - `heartbeat ...`：每小时一次的状态记录
 - `power_save was on -> set off`：省电模式被打开过，已经重新关掉
+- `after reconnect +60s: ...`：第一次复查仍然不通，60 秒后的第二次复查结果
+- `arp gw=... replies=n/5 slow=n`：重启前对路由器的 ARP 探测结果
+- `REBOOT: ...`：重连无效，已自动重启 NAS
+- `... not rebooting`：本来该重启，但因为是宽带问题、距上次重启不到 6 小时，或者 `REBOOT_ON_FAIL=0`，所以没有重启
+- `host booted ...s ago, waiting ...`：开机保护期内，暂不检测
+
+判断重连是否有效：`RECONNECT` 之后的 `after reconnect` 延迟恢复到几十毫秒，说明有效；如果之后出现 `REBOOT`，说明光重连不够，是靠重启恢复的。
 
 ## 更新
 
@@ -112,4 +126,4 @@ sudo rm -rf /DATA/AppData/wifi-watchdog   # 连同日志一起删除（可选）
 ## 权限说明
 
 - `--network host` 和 `NET_ADMIN`：用来读取、修改宿主机的 wlan0（省电设置、断开或启用网卡）。
-- `/run/dbus`：用来调用宿主机的 NetworkManager（`nmcli`）进行重连。不可用时会退回到 `ip link down/up`。
+- `/run/dbus`：用来调用宿主机的 NetworkManager（`nmcli`）进行重连，以及通过 systemd-logind 正常重启宿主机。不可用时，重连会退回到 `ip link down/up`，重启则无法执行（会写入日志）。
