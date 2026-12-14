@@ -2,8 +2,10 @@
 # WiFi watchdog: keeps a NAS's WiFi link healthy.
 #   1. turns WiFi power saving off (and keeps it off)
 #   2. when latency/packet loss shows the link is stuck -> reconnect WiFi
-#   3. if the link is still stuck after reconnecting -> reboot the host (rate limited)
-#   4. optional daily proactive reconnect (e.g. right after the router's scheduled reboot)
+#   3. when the AP->NAS rate stays stuck at a very low value (e.g. 6.5Mbps MCS0) -> reconnect WiFi
+#      (this state still passes ping, so latency/loss alone cannot see it)
+#   4. if the link is still stuck after reconnecting -> reboot the host (rate limited)
+#   5. optional daily proactive reconnect (e.g. right after the router's scheduled reboot)
 # Runs inside a container with --network host, NET_ADMIN and /run/dbus mounted.
 
 IF=${WIFI_IF:-wlan0}
@@ -13,6 +15,9 @@ LOSS_LIMIT=${LOSS_LIMIT:-60}              # % packet loss counted as bad
 RTT_LIMIT=${RTT_LIMIT:-800}               # ms average latency counted as bad
 BAD_LIMIT=${BAD_LIMIT:-3}                 # consecutive bad checks before reconnect
 COOLDOWN=${COOLDOWN:-300}                 # min seconds between reconnects
+RX_MIN=${RX_MIN:-20}                      # Mbps; rx bitrate below this counts as stuck (0 = disabled)
+RX_BAD_LIMIT=${RX_BAD_LIMIT:-10}          # consecutive low-rx checks before reconnect (~5 min)
+RX_COOLDOWN=${RX_COOLDOWN:-1800}          # min seconds between low-rx reconnects
 DAILY_AT=${DAILY_AT-0105}                 # HHMM daily reconnect; empty = disabled
 POWER_SAVE_OFF=${POWER_SAVE_OFF:-1}
 REBOOT_ON_FAIL=${REBOOT_ON_FAIL:-1}       # reboot host when reconnect does not help
@@ -54,6 +59,13 @@ probe() {
     if [ "$loss" -lt "$best_loss" ]; then best_loss=$loss; best_avg=$avg; fi
   done
   echo "$best_loss $best_avg"
+}
+
+rx_rate() { iw dev "$IF" link 2>/dev/null | awk '/rx bitrate/{print $3; exit}'; }
+
+# true when rx bitrate is known and below RX_MIN
+rx_low() {
+  [ "$RX_MIN" != "0" ] && [ -n "$1" ] && awk -v r="$1" -v m="$RX_MIN" 'BEGIN{exit !(r+0 < m+0)}'
 }
 
 is_bad() { [ "$1" -ge "$LOSS_LIMIT" ] || [ "$2" -ge "$RTT_LIMIT" ]; }
@@ -112,9 +124,9 @@ reboot_host() {
   sleep 300
 }
 
-log "watchdog start if=$IF targets='$TARGETS' interval=${INTERVAL}s daily_at='${DAILY_AT}' reboot_on_fail=$REBOOT_ON_FAIL host_uptime=$(host_uptime)s $(linkinfo)"
+log "watchdog start if=$IF targets='$TARGETS' interval=${INTERVAL}s daily_at='${DAILY_AT}' rx_min=${RX_MIN}Mbps reboot_on_fail=$REBOOT_ON_FAIL host_uptime=$(host_uptime)s $(linkinfo)"
 ps_off
-bad=0; last_rc=0; last_daily=""; n=0; grace_logged=0
+bad=0; rxbad=0; last_rx_rc=0; last_rc=0; last_daily=""; n=0; grace_logged=0
 while true; do
   ps_off
   up=$(host_uptime)
@@ -138,6 +150,20 @@ while true; do
   else
     [ "$bad" -gt 0 ] && log "recovered loss=${loss}% avg=${avg}ms"
     bad=0
+    # ping just ran, so the rx bitrate reflects fresh traffic
+    rx=$(rx_rate)
+    if rx_low "$rx"; then
+      rxbad=$((rxbad+1))
+      { [ "$rxbad" -le "$RX_BAD_LIMIT" ] || [ $((rxbad % 60)) -eq 0 ]; } && log "LOW-RX $rxbad/$RX_BAD_LIMIT rx=${rx}Mbps (< ${RX_MIN}) loss=${loss}% avg=${avg}ms $(linkinfo)"
+      if [ "$rxbad" -ge "$RX_BAD_LIMIT" ] && [ $((now-last_rx_rc)) -ge "$RX_COOLDOWN" ]; then
+        last_rx_rc=$now
+        reconnect "rx stuck at ${rx}Mbps" || reboot_host
+        rxbad=0
+      fi
+    else
+      [ "$rxbad" -gt 0 ] && log "rx recovered rx=${rx}Mbps"
+      rxbad=0
+    fi
   fi
   n=$((n+1))
   [ $((n % 120)) -eq 0 ] && log "heartbeat loss=${loss}% avg=${avg}ms $(linkinfo)"
